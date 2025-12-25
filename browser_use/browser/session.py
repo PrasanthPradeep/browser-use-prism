@@ -41,7 +41,7 @@ from browser_use.browser.events import (
 	TabClosedEvent,
 	TabCreatedEvent,
 )
-from browser_use.browser.profile import BrowserProfile, ProxySettings
+from browser_use.browser.profile import BrowserProfile, BrowserType, ProxySettings
 from browser_use.browser.views import BrowserStateSummary, TabInfo
 from browser_use.dom.views import DOMRect, EnhancedDOMTreeNode, TargetInfo
 from browser_use.observability import observe_debug
@@ -633,6 +633,9 @@ class BrowserSession(BaseModel):
 						)
 					except CloudBrowserError as e:
 						raise CloudBrowserError(f'Failed to create cloud browser: {e}')
+				elif self.browser_profile.browser_type == BrowserType.FIREFOX:
+					# Firefox uses BiDi, set a fake CDP URL for compatibility
+					self.browser_profile.cdp_url = "firefox://bidi"
 				elif self.is_local:
 					# Launch local browser using event-driven approach
 					launch_event = self.event_bus.dispatch(BrowserLaunchEvent())
@@ -646,7 +649,9 @@ class BrowserSession(BaseModel):
 				else:
 					raise ValueError('Got BrowserSession(is_local=False) but no cdp_url was provided to connect to!')
 
-			assert self.cdp_url and '://' in self.cdp_url
+			# For Firefox, we don't need a CDP URL since it uses BiDi
+			if self.browser_profile.browser_type != BrowserType.FIREFOX:
+				assert self.cdp_url and '://' in self.cdp_url
 
 			# Use lock to prevent concurrent connection attempts (race condition protection)
 			async with self._connection_lock:
@@ -1073,6 +1078,10 @@ class BrowserSession(BaseModel):
 	@property
 	def cdp_client(self) -> CDPClient:
 		"""Get the cached root CDP cdp_session.cdp_client. The client is created and started in self.connect()."""
+		if self.browser_profile.browser_type == BrowserType.FIREFOX:
+			# For Firefox, return a mock CDP client that provides BiDi compatibility
+			from browser_use.browser.firefox_session import FirefoxMockCDPClient
+			return FirefoxMockCDPClient(self)
 		assert self._cdp_client_root is not None, 'CDP client not initialized - browser may not be connected yet'
 		return self._cdp_client_root
 
@@ -1218,16 +1227,22 @@ class BrowserSession(BaseModel):
 		With autoAttach=True, sessions are created automatically by Chrome and added
 		to the pool via Target.attachedToTarget events. This method retrieves them.
 
+		For Firefox, returns a compatibility wrapper.
+
 		Args:
 			target_id: Target ID to get session for. If None, uses current agent focus.
 			focus: If True, switches agent focus to this target (page targets only).
 
 		Returns:
-			CDPSession for the specified target.
+			CDPSession for the specified target (or Firefox wrapper).
 
 		Raises:
 			ValueError: If target doesn't exist or session is not available.
 		"""
+		# Handle Firefox separately
+		if self.browser_profile.browser_type == BrowserType.FIREFOX:
+			return await self._get_or_create_firefox_session(target_id, focus)
+
 		assert self._cdp_client_root is not None, 'Root CDP client not initialized'
 		assert self.session_manager is not None, 'SessionManager not initialized'
 
@@ -1294,6 +1309,30 @@ class BrowserSession(BaseModel):
 				await session.cdp_client.send.Runtime.runIfWaitingForDebugger(session_id=session.session_id)
 			except Exception:
 				pass  # May fail if not waiting
+
+		return session
+
+	async def _get_or_create_firefox_session(self, target_id: TargetID | None = None, focus: bool = True):
+		"""Get Firefox session wrapper for compatibility with CDP interface."""
+		assert self.session_manager is not None, 'SessionManager not initialized'
+
+		# If no target_id specified, use current agent focus
+		if target_id is None:
+			target_id = self.agent_focus_target_id
+
+		if target_id is None:
+			# Get the first available page
+			page_targets = self.session_manager.get_all_page_targets()
+			if page_targets:
+				target_id = page_targets[0].target_id
+			else:
+				raise ValueError('No Firefox pages available')
+
+		# Get session from Firefox session manager
+		session = await self.session_manager.get_or_create_session(target_id, focus)
+
+		if focus and self.agent_focus_target_id != target_id:
+			self.agent_focus_target_id = target_id
 
 		return session
 
@@ -1484,12 +1523,57 @@ class BrowserSession(BaseModel):
 		self._watchdogs_attached = True
 
 	async def connect(self, cdp_url: str | None = None) -> Self:
-		"""Connect to a remote chromium-based browser via CDP using cdp-use.
+		"""Connect to browser via CDP (Chrome) or BiDi (Firefox).
 
 		This MUST succeed or the browser is unusable. Fails hard on any error.
 		"""
 
-		self.browser_profile.cdp_url = cdp_url or self.cdp_url
+		# Route based on browser type
+		if self.browser_profile.browser_type == BrowserType.FIREFOX:
+			return await self._connect_firefox()
+		else:
+			return await self._connect_chromium()
+
+	async def _connect_firefox(self) -> Self:
+		"""Connect to Firefox browser via Playwright BiDi."""
+		try:
+			from browser_use.browser.firefox_session import FirefoxSession, FirefoxSessionManager, FirefoxMockCDPClient
+
+			# Create Firefox session
+			firefox_session = FirefoxSession(self)
+			await firefox_session.connect()
+
+			# Create Firefox session manager
+			self.session_manager = FirefoxSessionManager(self)
+			self.session_manager.firefox_session = firefox_session  # Attach the session
+
+			# Initialize session manager
+			await self.session_manager.start_monitoring()
+
+			# Set up initial focus for Firefox
+			page_targets = self.session_manager.get_all_page_targets()
+			if page_targets:
+				initial_target = page_targets[0]
+				self.agent_focus_target_id = initial_target.target_id
+				self.logger.debug(f'Initial Firefox focus set to: {initial_target.target_id}')
+
+				# Dispatch initial focus event
+				from browser_use.browser.events import AgentFocusChangedEvent
+				self.event_bus.dispatch(AgentFocusChangedEvent(target_id=initial_target.target_id, url=initial_target.url))
+
+			return self
+
+		except Exception as e:
+			self.logger.error(f"Failed to connect to Firefox: {e}")
+			# Clean up on failure
+			if self.session_manager:
+				await self.session_manager.clear()
+				self.session_manager = None
+			raise RuntimeError(f'Failed to establish Firefox connection: {e}') from e
+
+	async def _connect_chromium(self) -> Self:
+		"""Connect to Chromium-based browser via CDP."""
+		# Ensure we have a CDP URL
 		if not self.cdp_url:
 			raise RuntimeError('Cannot setup CDP connection without CDP URL')
 
@@ -1579,68 +1663,14 @@ class BrowserSession(BaseModel):
 					except Exception as e:
 						self.logger.warning(f'Failed to redirect {target_url}: {e}')
 
-			# Ensure we have at least one page
-			if not page_targets_from_manager:
-				new_target = await self._cdp_client_root.send.Target.createTarget(params={'url': 'about:blank'})
-				target_id = new_target['targetId']
-				self.logger.debug(f'📄 Created new blank page: {target_id}')
-			else:
-				target_id = page_targets_from_manager[0].target_id
-				self.logger.debug(f'📄 Using existing page: {target_id}')
-
-			# Set up initial focus using the public API
-			# Note: get_or_create_cdp_session() will wait for attach event and set focus
-			try:
-				await self.get_or_create_cdp_session(target_id, focus=True)
-				# agent_focus_target_id is now set by get_or_create_cdp_session
-				self.logger.debug(f'📄 Agent focus set to {target_id[:8]}...')
-			except ValueError as e:
-				raise RuntimeError(f'Failed to get session for initial target {target_id}: {e}') from e
-
-			# Note: Lifecycle monitoring is enabled automatically in SessionManager._handle_target_attached()
-			# when targets attach, so no manual enablement needed!
-
-			# Enable proxy authentication handling if configured
-			await self._setup_proxy_auth()
-
-			# Verify the target is working
-			if self.agent_focus_target_id:
-				target = self.session_manager.get_target(self.agent_focus_target_id)
-				if target.title == 'Unknown title':
-					self.logger.warning('Target created but title is unknown (may be normal for about:blank)')
-
-			# Dispatch TabCreatedEvent for all initial tabs (so watchdogs can initialize)
-			for idx, target in enumerate(page_targets_from_manager):
-				target_url = target.url
-				self.logger.debug(f'Dispatching TabCreatedEvent for initial tab {idx}: {target_url}')
-				self.event_bus.dispatch(TabCreatedEvent(url=target_url, target_id=target.target_id))
-
-			# Dispatch initial focus event
-			if page_targets_from_manager:
-				initial_url = page_targets_from_manager[0].url
-				self.event_bus.dispatch(AgentFocusChangedEvent(target_id=page_targets_from_manager[0].target_id, url=initial_url))
-				self.logger.debug(f'Initial agent focus set to tab 0: {initial_url}')
-
 		except Exception as e:
-			# Fatal error - browser is not usable without CDP connection
-			self.logger.error(f'❌ FATAL: Failed to setup CDP connection: {e}')
-			self.logger.error('❌ Browser cannot continue without CDP connection')
-
-			# Clear SessionManager state
-			if self.session_manager:
-				try:
-					await self.session_manager.clear()
-					self.logger.debug('Cleared SessionManager state after initialization failure')
-				except Exception as cleanup_error:
-					self.logger.debug(f'Error clearing SessionManager: {cleanup_error}')
-
-			# Close CDP client WebSocket and unregister handlers
-			if self._cdp_client_root:
-				try:
+			# Clean up on failure
+			try:
+				if self._cdp_client_root:
 					await self._cdp_client_root.stop()  # Close WebSocket and unregister handlers
 					self.logger.debug('Closed CDP client WebSocket after initialization failure')
-				except Exception as cleanup_error:
-					self.logger.debug(f'Error closing CDP client: {cleanup_error}')
+			except Exception as cleanup_error:
+				self.logger.debug(f'Error closing CDP client: {cleanup_error}')
 
 			self.session_manager = None
 			self._cdp_client_root = None

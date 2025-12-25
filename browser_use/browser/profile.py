@@ -287,8 +287,15 @@ class BrowserChannel(str, Enum):
 	MSEDGE_CANARY = 'msedge-canary'
 
 
+class BrowserType(str, Enum):
+	"""Browser engine types supported by browser-use."""
+	CHROMIUM = 'chromium'  # Chrome/Chromium with CDP
+	FIREFOX = 'firefox'    # Firefox with WebDriver BiDi
+
+
 # Using constants from central location in browser_use.config
 BROWSERUSE_DEFAULT_CHANNEL = BrowserChannel.CHROMIUM
+BROWSERUSE_DEFAULT_TYPE = BrowserType.CHROMIUM
 
 
 # ===== Type definitions with validators =====
@@ -564,6 +571,10 @@ class BrowserProfile(BrowserConnectArgs, BrowserLaunchPersistentContextArgs, Bro
 	use_cloud: bool = Field(
 		default=False,
 		description='Use browser-use cloud browser service instead of local browser',
+	)
+	browser_type: BrowserType = Field(
+		default=BROWSERUSE_DEFAULT_TYPE,
+		description='Browser engine type to use (chromium for Chrome/CDP, firefox for Firefox/WebDriver BiDi)',
 	)
 
 	@property

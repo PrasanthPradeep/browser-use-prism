@@ -125,7 +125,7 @@ class LocalBrowserWatchdog(BaseWatchdog):
 				else:
 					# self.logger.debug('[LocalBrowserWatchdog] 🔍 Looking for local browser binary path...')
 					# Try fallback paths first (system browsers preferred)
-					browser_path = self._find_installed_browser_path()
+					browser_path = self._find_installed_browser_path(self.browser_session.browser_profile.browser_type.value)
 					if not browser_path:
 						self.logger.error(
 							'[LocalBrowserWatchdog] ⚠️ No local browser binary found, installing browser using playwright subprocess...'
@@ -215,14 +215,17 @@ class LocalBrowserWatchdog(BaseWatchdog):
 		raise RuntimeError(f'Failed to launch browser after {max_retries} attempts')
 
 	@staticmethod
-	def _find_installed_browser_path() -> str | None:
+	def _find_installed_browser_path(self, browser_type: str = 'chromium') -> str | None:
 		"""Try to find browser executable from common fallback locations.
 
 		Prioritizes:
-		1. System Chrome Stable
-		1. Playwright chromium
-		2. Other system native browsers (Chromium -> Chrome Canary/Dev -> Brave)
-		3. Playwright headless-shell fallback
+		1. System Chrome Stable (for chromium)
+		1. System Firefox (for firefox)
+		2. Playwright browsers
+		3. Other system native browsers
+
+		Args:
+			browser_type: 'chromium' or 'firefox'
 
 		Returns:
 			Path to browser executable or None if not found
@@ -237,54 +240,80 @@ class LocalBrowserWatchdog(BaseWatchdog):
 		# Get playwright browsers path from environment variable if set
 		playwright_path = os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
 
-		if system == 'Darwin':  # macOS
-			if not playwright_path:
-				playwright_path = '~/Library/Caches/ms-playwright'
-			patterns = [
-				'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-				f'{playwright_path}/chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-				'/Applications/Chromium.app/Contents/MacOS/Chromium',
-				'/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
-				'/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-				f'{playwright_path}/chromium_headless_shell-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-			]
-		elif system == 'Linux':
-			if not playwright_path:
-				playwright_path = '~/.cache/ms-playwright'
-			patterns = [
-				'/usr/bin/google-chrome-stable',
-				'/usr/bin/google-chrome',
-				'/usr/local/bin/google-chrome',
-				f'{playwright_path}/chromium-*/chrome-linux*/chrome',
-				'/usr/bin/chromium',
-				'/usr/bin/chromium-browser',
-				'/usr/local/bin/chromium',
-				'/snap/bin/chromium',
-				'/usr/bin/google-chrome-beta',
-				'/usr/bin/google-chrome-dev',
-				'/usr/bin/brave-browser',
-				f'{playwright_path}/chromium_headless_shell-*/chrome-linux*/chrome',
-			]
-		elif system == 'Windows':
-			if not playwright_path:
-				playwright_path = r'%LOCALAPPDATA%\ms-playwright'
-			patterns = [
-				r'C:\Program Files\Google\Chrome\Application\chrome.exe',
-				r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
-				r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe',
-				r'%PROGRAMFILES%\Google\Chrome\Application\chrome.exe',
-				r'%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe',
-				f'{playwright_path}\\chromium-*\\chrome-win\\chrome.exe',
-				r'C:\Program Files\Chromium\Application\chrome.exe',
-				r'C:\Program Files (x86)\Chromium\Application\chrome.exe',
-				r'%LOCALAPPDATA%\Chromium\Application\chrome.exe',
-				r'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe',
-				r'C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe',
-				r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
-				r'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
-				r'%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe',
-				f'{playwright_path}\\chromium_headless_shell-*\\chrome-win\\chrome.exe',
-			]
+		if browser_type == 'firefox':
+			if system == 'Darwin':  # macOS
+				if not playwright_path:
+					playwright_path = '~/Library/Caches/ms-playwright'
+				patterns = [
+					'/Applications/Firefox.app/Contents/MacOS/firefox',
+					f'{playwright_path}/firefox-*/firefox/Nightly.app/Contents/MacOS/firefox',
+				]
+			elif system == 'Linux':
+				if not playwright_path:
+					playwright_path = '~/.cache/ms-playwright'
+				patterns = [
+					'/usr/bin/firefox',
+					'/usr/local/bin/firefox',
+					'/snap/bin/firefox',
+					f'{playwright_path}/firefox-*/firefox/firefox',
+				]
+			elif system == 'Windows':
+				if not playwright_path:
+					playwright_path = r'%LOCALAPPDATA%\ms-playwright'
+				patterns = [
+					r'C:\Program Files\Mozilla Firefox\firefox.exe',
+					r'C:\Program Files (x86)\Mozilla Firefox\firefox.exe',
+					f'{playwright_path}\\firefox-*\\firefox\\firefox.exe',
+				]
+		else:  # chromium
+			if system == 'Darwin':  # macOS
+				if not playwright_path:
+					playwright_path = '~/Library/Caches/ms-playwright'
+				patterns = [
+					'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+					f'{playwright_path}/chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+					'/Applications/Chromium.app/Contents/MacOS/Chromium',
+					'/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+					'/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+					f'{playwright_path}/chromium_headless_shell-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+				]
+			elif system == 'Linux':
+				if not playwright_path:
+					playwright_path = '~/.cache/ms-playwright'
+				patterns = [
+					'/usr/bin/google-chrome-stable',
+					'/usr/bin/google-chrome',
+					'/usr/local/bin/google-chrome',
+					f'{playwright_path}/chromium-*/chrome-linux*/chrome',
+					'/usr/bin/chromium',
+					'/usr/bin/chromium-browser',
+					'/usr/local/bin/chromium',
+					'/snap/bin/chromium',
+					'/usr/bin/google-chrome-beta',
+					'/usr/bin/google-chrome-dev',
+					'/usr/bin/brave-browser',
+					f'{playwright_path}/chromium_headless_shell-*/chrome-linux*/chrome',
+				]
+			elif system == 'Windows':
+				if not playwright_path:
+					playwright_path = r'%LOCALAPPDATA%\ms-playwright'
+				patterns = [
+					r'C:\Program Files\Google\Chrome\Application\chrome.exe',
+					r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
+					r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe',
+					r'%PROGRAMFILES%\Google\Chrome\Application\chrome.exe',
+					r'%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe',
+					f'{playwright_path}\\chromium-*\\chrome-win\\chrome.exe',
+					r'C:\Program Files\Chromium\Application\chrome.exe',
+					r'C:\Program Files (x86)\Chromium\Application\chrome.exe',
+					r'%LOCALAPPDATA%\Chromium\Application\chrome.exe',
+					r'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe',
+					r'C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe',
+					r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+					r'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
+					r'%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe',
+					f'{playwright_path}\\chromium_headless_shell-*\\chrome-win\\chrome.exe',
+				]
 
 		for pattern in patterns:
 			# Expand user home directory
@@ -325,8 +354,11 @@ class LocalBrowserWatchdog(BaseWatchdog):
 		"""Get browser executable path from playwright in a subprocess to avoid thread issues."""
 		import platform
 
+		# Choose browser to install based on profile
+		browser_name = 'firefox' if self.browser_session.browser_profile.browser_type.value == 'firefox' else 'chrome'
+
 		# Build command - only use --with-deps on Linux (it fails on Windows/macOS)
-		cmd = ['uvx', 'playwright', 'install', 'chrome']
+		cmd = ['uvx', 'playwright', 'install', browser_name]
 		if platform.system() == 'Linux':
 			cmd.append('--with-deps')
 
@@ -340,11 +372,12 @@ class LocalBrowserWatchdog(BaseWatchdog):
 		try:
 			stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=60.0)
 			self.logger.debug(f'[LocalBrowserWatchdog] 📦 Playwright install output: {stdout}')
-			browser_path = self._find_installed_browser_path()
+			browser_path = self._find_installed_browser_path(self.browser_session.browser_profile.browser_type.value)
 			if browser_path:
 				return browser_path
 			self.logger.error(f'[LocalBrowserWatchdog] ❌ Playwright local browser installation error: \n{stdout}\n{stderr}')
-			raise RuntimeError('No local browser path found after: uvx playwright install chrome')
+			browser_cmd = ' '.join(cmd)
+			raise RuntimeError(f'No local browser path found after: {browser_cmd}')
 		except TimeoutError:
 			# Kill the subprocess if it times out
 			process.kill()
